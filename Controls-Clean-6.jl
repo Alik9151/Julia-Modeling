@@ -1,21 +1,5 @@
-# trailer_sway.jl
-#
-# Linear coupled tractor-trailer yaw-plane model with hitch force feedback.
-# Simulates trailer sway and finds the critical speed where instability begins.
-#
-# States: x = [v1, r1, r2, θ, ψ1, y]  (lateral vel, tractor/trailer yaw rate,
-#         articulation angle, tractor heading, tractor lateral position)
-# Input:  δ = front steering angle [rad]
-#
-# Assumptions: linear tires (valid < ~0.4 g), constant forward speed V,
-# planar motion, small angles.
-#
-# ψ1 and y are pure kinematic integrators (two eigenvalues at 0), so all
-# stability/eigen analysis uses the 4x4 dynamic block A[1:4, 1:4].
-
 using LinearAlgebra, Roots, Plots, ControlSystems
 
-# ---------------------------------------------------------------- parameters
 Base.@kwdef struct Params
     m1::Float64 = 2500.0   # tractor mass [kg]
     I1::Float64 = 5000.0   # tractor yaw inertia [kg m^2]
@@ -31,10 +15,6 @@ Base.@kwdef struct Params
     C2::Float64 = 80e3     # trailer cornering stiffness [N/rad]
 end
 
-# ------------------------------------------------------------- model builder
-"""Returns (sys_dyn, sys_full) state-space models at speed V (V > 0).
-sys_dyn: 4-state dynamic core [v1, r1, r2, θ]
-sys_full: 6-state full model [v1, r1, r2, θ, ψ1, y]"""
 function build_models(V, p::Params)
     (; m1, I1, a, b, h, Cf, Cr, m2, I2, a2, L2, C2) = p
 
@@ -42,7 +22,6 @@ function build_models(V, p::Params)
          -m2*(b+h)   I1+m2*(b+h)^2    m2*a2*(b+h)
          -m2*a2      m2*a2*(b+h)      I2+m2*a2^2 ]
 
-    # tire forces: [Fyf; Fyr; Fy2] = Ct*x + Cd*δ
     Ct = [ -Cf/V  -Cf*a/V      0.0      0.0
            -Cr/V   Cr*b/V      0.0      0.0
            -C2/V   C2*(b+h)/V  C2*L2/V -C2  ]
@@ -56,10 +35,9 @@ function build_models(V, p::Params)
            0.0   m2*(b+h)*V  0.0  0.0
            0.0   m2*a2*V     0.0  0.0 ]
 
-    A4 = vcat(M \ (T*Ct + Gv), [0.0 1.0 -1.0 0.0])   # θ̇ = r1 - r2
+    A4 = vcat(M \ (T*Ct + Gv), [0.0 1.0 -1.0 0.0])
     B4 = vcat(M \ (T*Cd), 0.0)
 
-    # kinematic augmentation: ψ̇1 = r1, ẏ = v1 + V*ψ1 (small-angle)
     A = [A4             zeros(4, 2)
          0.0 1.0 0.0 0.0 0.0 0.0
          1.0 0.0 0.0 0.0 V   0.0]
@@ -73,22 +51,18 @@ end
 
 dyn_poles(V, p) = poles(build_models(V, p)[1])
 
-# ---------------------------------------------------------- stability metrics
 max_re(V, p) = maximum(real, dyn_poles(V, p))
 
-"Max Re(λ) of oscillatory modes only (true sway). -Inf if none exist."
 function sway_re(V, p; ωmin = 0.1)
     osc = filter(x -> abs(imag(x)) > ωmin, dyn_poles(V, p))
     isempty(osc) ? -Inf : maximum(real, osc)
 end
 
-"Max Re(λ) of real poles only (divergent/jackknife-type). -Inf if none."
 function diverg_re(V, p; ωmin = 0.1)
     re = filter(x -> abs(imag(x)) <= ωmin, dyn_poles(V, p))
     isempty(re) ? -Inf : maximum(real, re)
 end
 
-"Lowest speed in [Vlo, Vhi] where metric crosses zero, or nothing."
 function critical_speed(metric, p; Vlo = 5.0, Vhi = 70.0, n = 200)
     Vs = range(Vlo, Vhi; length = n)
     f(V) = metric(V, p)
@@ -100,9 +74,6 @@ function critical_speed(metric, p; Vlo = 5.0, Vhi = 70.0, n = 200)
     return nothing
 end
 
-# --------------------------------------------------------- mode identification
-"""Prints dynamic-block eigenvalues with unit-normalized participation
-[β, r1, r2, θ]. v1 is scaled by V (≈ sideslip angle) for comparability."""
 function mode_table(V, p)
     sys_dyn = build_models(V, p)[1]
     F = eigen(sys_dyn.A)
@@ -116,9 +87,6 @@ function mode_table(V, p)
     end
 end
 
-# ------------------------------------------------------------ time simulation
-"""Simulates a steering pulse (amplitude δ0 [rad] for t ∈ [0.5, 1.0] s).
-Returns (t, X) with X columns = states [v1, r1, r2, θ, ψ1, y]."""
 function simulate(V, p; δ0 = 0.05, tf = 15.0, dt = 0.002)
     sys_full = build_models(V, p)[2]
     ts = 0.0:dt:tf
@@ -127,14 +95,9 @@ function simulate(V, p; δ0 = 0.05, tf = 15.0, dt = 0.002)
     return res.t, res.x
 end
 
-# ----------------------------------------------------------------- LQR control
-"""Designs an LQR controller for the full 6-state system to suppress trailer
-sway and maintain lane position. Returns (K, closed-loop StateSpace model)."""
 function design_lqr(V, p::Params)
     _, sys_full = build_models(V, p)
 
-    # Q penalizes state deviations [v1, r1, r2, θ, ψ1, y]; heavy weight on
-    # articulation angle (θ) and lateral position (y)
     Q = Diagonal([0, 0.0, 0.0, 50.0, 20.0, 25.0])
     R = [100.0;;]
 
@@ -146,13 +109,11 @@ function design_lqr(V, p::Params)
     return K, sys_cl
 end
 
-"""Simulates an initial-condition disturbance (e.g. wind gust on the trailer)
-under closed-loop LQR control. Returns (t, X, control effort)."""
 function simulate_lqr(V, p::Params; tf = 20.0, dt = 0.01)
     K, sys_cl = design_lqr(V, p)
     ts = 0.0:dt:tf
 
-    x0 = [0.0, 0.0, 0.0, deg2rad(5.0), 0.0, 0.0]  # 5° initial articulation
+    x0 = [0.0, 0.0, 0.0, deg2rad(5.0), 0.0, 0.0] 
     u = zeros(1, length(ts))
 
     res = lsim(sys_cl, u, ts, x0=x0)
@@ -161,20 +122,18 @@ function simulate_lqr(V, p::Params; tf = 20.0, dt = 0.01)
     return res.t, res.x, control_effort
 end
 
-# --------------------------------------------------------------------- main
+
 function main()
-    p = Params()                                                # baseline (stable)
+    p = Params()                                                # baseline stable
     p_bad = Params(a2 = 5.0, C2 = 40e3, m2 = 2400, I2 = 9000)    # destabilized
 
     output_dir = "plots_output"
     mkpath(output_dir)
     println("Saving plots to folder: ", abspath(output_dir))
 
-    # 1. mode shapes at moderate speed
     mode_table(25.0, p)
     mode_table(25.0, p_bad)
 
-    # 2. damping vs speed, sway and divergent modes separately
     Vs = 5.0:0.5:70.0
     for (cfg, name) in ((p, "baseline"), (p_bad, "destabalized"))
         sway = [sway_re(V, cfg) for V in Vs]
@@ -195,7 +154,6 @@ function main()
         end
     end
 
-    # 3. tongue-load sensitivity: trailer CG position vs critical sway speed
     a2s = 3.0:0.25:5.25
     Vcs = [critical_speed(sway_re, Params(a2 = a2, C2 = 40e3, m2 = 2400, I2 = 9000))
            for a2 in a2s]
@@ -207,7 +165,6 @@ function main()
                     title = "Stability boundary vs trailer loading")
     savefig(plt_sens, joinpath(output_dir, "tongue_load_sensitivity.png"))
 
-    # 4. time-domain sway demo: steering pulse below/above critical speed
     Vc = critical_speed(sway_re, p_bad)
     if !isnothing(Vc)
         for V in (0.8Vc, 1.05Vc)
@@ -225,7 +182,6 @@ function main()
         end
     end
 
-    # 5. LQR control demo
     println("\nRunning LQR closed-loop simulation...")
     V_unstable = 35.0
     t_lqr, X_lqr, u_lqr = simulate_lqr(V_unstable, p_bad)

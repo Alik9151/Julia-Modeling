@@ -1,18 +1,5 @@
-# trailer_sway.jl
-#
-# Linear coupled tractor-trailer yaw-plane model with hitch force feedback.
-# Simulates trailer sway and finds the critical speed where instability begins.
-#
-# States: x = [v1, r1, r2, θ, ψ1, y]  (lateral vel, tractor/trailer yaw rate,
-#         articulation angle, tractor heading, tractor lateral position)
-# Input:  δ = front steering angle [rad]
-#
-# Assumptions: linear tires (valid < ~0.4 g), constant forward speed V,
-# planar motion, small angles.
-
 using LinearAlgebra, Roots, Plots, ControlSystems
 
-# ---------------------------------------------------------------- parameters
 Base.@kwdef struct Params
     m1::Float64 = 2.5      # tractor mass [kg] (NeoRacer scale)
     I1::Float64 = 0.03     # tractor yaw inertia [kg m^2]
@@ -21,15 +8,13 @@ Base.@kwdef struct Params
     h::Float64  = 0.08     # rear axle -> hitch [m]
     Cf::Float64 = 150.0    # front cornering stiffness [N/rad] (RC rubber tires)
     Cr::Float64 = 150.0    # rear cornering stiffness [N/rad]
-    m2::Float64 = 2.0      # trailer mass [kg] (very heavy for this scale)
+    m2::Float64 = 4.2      # trailer mass [kg] (very heavy for this scale)
     I2::Float64 = 0.05     # trailer yaw inertia [kg m^2]
     a2::Float64 = 0.25     # hitch -> trailer CG [m] (CG is BEHIND the axle)
     L2::Float64 = 0.20     # hitch -> trailer axle [m]
     C2::Float64 = 40.0     # trailer cornering stiffness [N/rad] (hard 3D printed wheels)
 end
 
-# ------------------------------------------------------------- model builder
-"""Returns (sys_dyn, sys_full) state-space models at speed V (V > 0)."""
 function build_models(V, p::Params)
     (; m1, I1, a, b, h, Cf, Cr, m2, I2, a2, L2, C2) = p
 
@@ -37,7 +22,6 @@ function build_models(V, p::Params)
          -m2*(b+h)   I1+m2*(b+h)^2    m2*a2*(b+h)
          -m2*a2      m2*a2*(b+h)      I2+m2*a2^2 ]
 
-    # tire forces: [Fyf; Fyr; Fy2] = Ct*x + Cd*δ
     Ct = [ -Cf/V  -Cf*a/V      0.0      0.0
            -Cr/V   Cr*b/V      0.0      0.0
            -C2/V   C2*(b+h)/V  C2*L2/V -C2  ]
@@ -51,10 +35,9 @@ function build_models(V, p::Params)
            0.0   m2*(b+h)*V  0.0  0.0
            0.0   m2*a2*V     0.0  0.0 ]
 
-    A4 = vcat(M \ (T*Ct + Gv), [0.0 1.0 -1.0 0.0])   # θ̇ = r1 - r2
+    A4 = vcat(M \ (T*Ct + Gv), [0.0 1.0 -1.0 0.0]) 
     B4 = vcat(M \ (T*Cd), 0.0)
 
-    # kinematic augmentation: ψ̇1 = r1, ẏ = v1 + V*ψ1 (small-angle)
     A = [A4            zeros(4, 2)
          0.0 1.0 0.0 0.0 0.0 0.0
          1.0 0.0 0.0 0.0 V   0.0]
@@ -68,22 +51,18 @@ end
 
 dyn_poles(V, p) = poles(build_models(V, p)[1])
 
-# ---------------------------------------------------------- stability metrics
 max_re(V, p) = maximum(real, dyn_poles(V, p))
 
-"Max Re(λ) of oscillatory modes only (true sway). -Inf if none exist."
 function sway_re(V, p; ωmin = 0.1)
     osc = filter(x -> abs(imag(x)) > ωmin, dyn_poles(V, p))
     isempty(osc) ? -Inf : maximum(real, osc)
 end
 
-"Max Re(λ) of real poles only (divergent/jackknife-type). -Inf if none."
 function diverg_re(V, p; ωmin = 0.1)
     re = filter(x -> abs(imag(x)) <= ωmin, dyn_poles(V, p))
     isempty(re) ? -Inf : maximum(real, re)
 end
 
-"Lowest speed in [Vlo, Vhi] where metric crosses zero, or nothing. Adjusted to RC scale speeds."
 function critical_speed(metric, p; Vlo = 1.0, Vhi = 15.0, n = 200)
     Vs = range(Vlo, Vhi; length = n)
     f(V) = metric(V, p)
@@ -95,7 +74,6 @@ function critical_speed(metric, p; Vlo = 1.0, Vhi = 15.0, n = 200)
     return nothing
 end
 
-# --------------------------------------------------------- mode identification
 function mode_table(V, p)
     sys_dyn = build_models(V, p)[1]
     F = eigen(sys_dyn.A)
@@ -109,7 +87,6 @@ function mode_table(V, p)
     end
 end
 
-# ------------------------------------------------------------ time simulation
 function simulate(V, p; δ0 = 0.05, tf = 10.0, dt = 0.002)
     sys_full = build_models(V, p)[2]
     ts = 0.0:dt:tf
@@ -118,7 +95,6 @@ function simulate(V, p; δ0 = 0.05, tf = 10.0, dt = 0.002)
     return res.t, res.x
 end
 
-# ----------------------------------------------------------------- LQR control
 function design_lqr(V, p::Params)
     _, sys_full = build_models(V, p)
     Q = Diagonal([0, 0.0, 0.0, 50.0, 20.0, 25.0])
@@ -144,31 +120,106 @@ end
 function simulate_lqr(V, p::Params; tf = 10.0, dt = 0.01)
     K, sys_cl = design_lqr(V, p)
     ts = 0.0:dt:tf
-    x0 = [0.0, 0.0, 0.0, deg2rad(5.0), 0.0, 0.0]  # 5° initial articulation
+    x0 = [0.0, 0.0, 0.0, deg2rad(5.0), 0.0, 0.0] 
     u = zeros(1, length(ts))
     res = lsim(sys_cl, u, ts, x0=x0)
     control_effort = [-dot(K, x) for x in eachcol(res.x)]
     return res.t, res.x, control_effort
 end
 
-# --------------------------------------------------------------------- main
-function main()
-    # Baseline (stable): Move trailer CG forward (a2 = 0.10m, which is ahead of L2=0.20m)
-    p = Params(a2 = 0.10)                               
-    # Destabilized: Uses default struct where CG is behind axle (a2 = 0.25m, L2=0.20m)
-    p_bad = Params()    
+function pole_map(p1, p2;
+                  Vmin=5.0,
+                  Vmax=70.0,
+                  dV=1.0)
 
+    Vs = Vmin:dV:Vmax
+
+    plt = plot(
+        xlabel = "Real(λ) [1/s]",
+        ylabel = "Imag(λ) [rad/s]",
+        title = "Root Locus of Tractor-Trailer Modes",
+        legend = :topright,
+        aspect_ratio = :equal,
+        xlims = (-30, 15),
+        ylims = (-15, 15),
+    )
+
+    vline!(plt, [0], color=:black, linestyle=:dash, label="Imaginary axis")
+
+    for (cfg, color, label) in (
+            (p1, :blue, "Forward CG"),
+            (p2, :red, "Rearward CG"))
+
+        eigs = [sort(dyn_poles(V, cfg), by=x->imag(x)) for V in Vs]
+
+        # Track each eigenvalue branch
+        for mode = 1:4
+
+            xs = [real(eigs[i][mode]) for i in eachindex(Vs)]
+            ys = [imag(eigs[i][mode]) for i in eachindex(Vs)]
+
+            plot!(plt, xs, ys,
+                  color=color,
+                  lw=2,
+                  label=(mode==1 ? label : ""))
+
+            # arrows every ~10 m/s
+            step = max(1, Int(round(10/dV)))
+
+            for i in 1:step:length(Vs)-1
+                quiver!(
+                    plt,
+                    [xs[i]],
+                    [ys[i]],
+                    quiver=([xs[i+1]-xs[i]], [ys[i+1]-ys[i]]),
+                    color=color,
+                    label=false
+                )
+            end
+
+            # starting point
+            scatter!(plt,
+                     [xs[1]],
+                     [ys[1]],
+                     marker=:circle,
+                     color=color,
+                     label=false)
+
+            # ending point
+            scatter!(plt,
+                     [xs[end]],
+                     [ys[end]],
+                     marker=:star5,
+                     color=color,
+                     label=false)
+        end
+    end
+
+    return plt
+end
+
+function main()
+    p = Params(a2 = 0.10)                               
+    p_bad = Params()    
+        
     output_dir = "plots_output"
     mkpath(output_dir)
     println("Saving plots to folder: ", abspath(output_dir))
 
-    # 1. mode shapes at moderate RC speed (3 m/s)
+    plt_root = pole_map(p, p_bad;
+                    Vmin=1,
+                    Vmax=15,
+                    dV=0.1)
+
+    savefig(plt_root,
+            joinpath(output_dir,
+            "root_locus_overlay.png"))
+
     mode_table(3.0, p)
     mode_table(3.0, p_bad)
 
-    # 2. damping vs speed for RC scale (1.0 to 15.0 m/s)
     Vs = 1.0:0.1:15.0
-    for (cfg, name) in ((p, "baseline"), (p_bad, "destabilized"))
+    for (cfg, name) in ((p, "forward_cg"), (p_bad, "rearward_cg"))
         sway = [sway_re(V, cfg) for V in Vs]
         divg = [diverg_re(V, cfg) for V in Vs]
         plt = plot(Vs, sway; label = "sway (oscillatory)", lw = 2,
@@ -187,7 +238,6 @@ function main()
         end
     end
 
-    # 3. tongue-load sensitivity: trailer CG position vs critical sway speed (RC Scale)
     a2s = 0.10:0.01:0.35
     Vcs = [critical_speed(sway_re, Params(a2 = a2)) for a2 in a2s]
     ok = .!isnothing.(Vcs)
@@ -198,7 +248,6 @@ function main()
                     title = "Stability boundary vs trailer loading")
     savefig(plt_sens, joinpath(output_dir, "tongue_load_sensitivity.png"))
 
-    # 4. time-domain sway demo: steering pulse below/above critical speed
     Vc = critical_speed(sway_re, p_bad)
     if !isnothing(Vc)
         for V in (0.8Vc, 1.05Vc)
@@ -216,9 +265,8 @@ function main()
         end
     end
 
-    # 5. LQR control demo at a fast RC speed
     println("\nRunning LQR closed-loop simulation...")
-    V_unstable = 3.0 # ~11 mph, fast enough to induce speed wobbles
+    V_unstable = 3.0 
     t_lqr, X_lqr, u_lqr = simulate_lqr(V_unstable, p_bad)
 
     _, sys_full_ol = build_models(V_unstable, p_bad)
