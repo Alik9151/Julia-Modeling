@@ -15,10 +15,6 @@ Base.@kwdef struct Params
     C2::Float64 = 40.0     # trailer cornering stiffness [N/rad] (hard 3D printed wheels)
 end
 
-# ============================================================
-# Core vehicle model
-# ============================================================
-
 function build_models(V, p::Params)
     (; m1, I1, a, b, h, Cf, Cr, m2, I2, a2, L2, C2) = p
 
@@ -98,10 +94,6 @@ function simulate(V, p; δ0 = 0.05, tf = 10.0, dt = 0.002)
     return res.t, res.x
 end
 
-# ============================================================
-# Full-state LQR (baseline controller)
-# ============================================================
-
 function design_lqr(V, p::Params; verbose::Bool = false)
     _, sys_full = build_models(V, p)
     Q = Diagonal([0, 0.0, 0.0, 50.0, 20.0, 25.0])
@@ -134,12 +126,6 @@ function simulate_lqr(V, p::Params; tf = 10.0, dt = 0.01)
     control_effort = [-dot(K, x) for x in eachcol(res.x)]
     return res.t, res.x, control_effort
 end
-
-# ============================================================
-# LQG: estimate the trailer states (θ, r2) from tractor-only sensing
-# Measured: v1 (lat vel), r1 (yaw rate), ψ1 (heading), y (lane pos)
-# Hidden:   r2 (trailer yaw rate), θ (articulation angle)
-# ============================================================
 
 function build_meas_model(V, p::Params)
     _, sys_full = build_models(V, p)
@@ -187,14 +173,12 @@ function estimation_cost(logparams, V, p::Params)
     L = try
         kalman(sys_meas, W, Vn)
     catch
-        return 1e6   # infeasible noise combo -> penalize, don't crash the optimizer
+        return 1e6
     end
 
     K, _ = design_lqr(V, p)
     ts, X, Xhat, _ = simulate_lqg_with_L(V, p, K, L, C_meas; tf = 6.0, dt = 0.01)
 
-    # Weight articulation (θ) and trailer yaw (r2) error most heavily —
-    # these are the states we CAN'T sense directly, so they're the real test
     err = sum(
         5.0 * (X[i][4] - Xhat[i][4])^2 +   # θ
         5.0 * (X[i][3] - Xhat[i][3])^2 +   # r2
@@ -206,10 +190,6 @@ end
 
 function tune_kalman(V, p::Params; iterations = 300,
                       log_lower = -10.0, log_upper = 5.0)
-    # Bounded search: clip log-variances to [log_lower, log_upper] so no single
-    # state/measurement variance can blow up to a numerically "cheap" extreme
-    # (e.g. an unobservable state like θ driving its own process noise to ~1e3+).
-    # exp(-10) ≈ 4.5e-5, exp(5) ≈ 148 — a wide but physically sane variance range.
     n = 10
     x0     = vcat(fill(log(0.01), 6), fill(log(0.05), 4))
     lower  = fill(log_lower, n)
@@ -236,10 +216,6 @@ function tune_kalman(V, p::Params; iterations = 300,
     println("\nFinal cost: ", result.minimum)
     return W_opt, Vn_opt, L_opt
 end
-
-# ============================================================
-# Plotting helpers
-# ============================================================
 
 function pole_map(p1, p2; Vmin=5.0, Vmax=70.0, dV=1.0)
     Vs = Vmin:dV:Vmax
@@ -283,9 +259,6 @@ function pole_map(p1, p2; Vmin=5.0, Vmax=70.0, dV=1.0)
     return plt
 end
 
-# ============================================================
-# Main
-# ============================================================
 
 function main()
     p = Params(a2 = 0.10)
@@ -294,15 +267,12 @@ function main()
     output_dir = "plots_output"
     mkpath(output_dir)
     println("Saving plots to folder: ", abspath(output_dir))
-
-    # --- Root locus overlay ---
     plt_root = pole_map(p, p_bad; Vmin=1, Vmax=15, dV=0.1)
     savefig(plt_root, joinpath(output_dir, "root_locus_overlay.png"))
 
     mode_table(3.0, p)
     mode_table(3.0, p_bad)
 
-    # --- Open-loop stability sweeps ---
     Vs = 1.0:0.1:15.0
     for (cfg, name) in ((p, "forward_cg"), (p_bad, "rearward_cg"))
         sway = [sway_re(V, cfg) for V in Vs]
@@ -323,7 +293,6 @@ function main()
         end
     end
 
-    # --- Tongue-load sensitivity ---
     a2s = 0.10:0.01:0.35
     Vcs = [critical_speed(sway_re, Params(a2 = a2)) for a2 in a2s]
     ok = .!isnothing.(Vcs)
@@ -334,7 +303,6 @@ function main()
                     title = "Stability boundary vs trailer loading")
     savefig(plt_sens, joinpath(output_dir, "tongue_load_sensitivity.png"))
 
-    # --- Open-loop sway response near critical speed ---
     Vc = critical_speed(sway_re, p_bad)
     if !isnothing(Vc)
         for V in (0.8Vc, 1.05Vc)
@@ -352,7 +320,6 @@ function main()
         end
     end
 
-    # --- Full-state LQR closed loop ---
     println("\nRunning LQR closed-loop simulation (full-state feedback)...")
     V_unstable = 3.0
     design_lqr(V_unstable, p_bad; verbose = true)   # print gains once, here only
@@ -381,7 +348,6 @@ function main()
                         xlabel = "t [s]", title="LQR Steering Effort")
     savefig(plt_lqr_ctrl, joinpath(output_dir, "lqr_control_effort.png"))
 
-    # --- LQG: tune Kalman filter, then run tractor-only-sensing closed loop ---
     println("\nTuning Kalman filter for tractor-only sensing (v1, r1, ψ1, y)...")
     W_opt, Vn_opt, L_opt = tune_kalman(V_unstable, p_bad; iterations = 150)
 
